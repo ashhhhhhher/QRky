@@ -1,18 +1,32 @@
 <template>
-  <div class="forecast-section">
-    <h2>Forecasting</h2>
-    <div class="forecast-item">
-      <h3>Baseline Attendance</h3>
-      <p>Expected turnout: <b>{{ attendanceBaseline }}</b> members</p>
-      <canvas ref="attendanceCanvas"></canvas>
-    </div>
-    <div class="forecast-item">
-      <h3>Active D-Groups</h3>
-      <p>Current active groups: <b>{{ dgroupBaseline }}</b></p>
-    </div>
-    <div class="forecast-item">
-      <h3>Volunteer Count</h3>
-      <p>Average volunteers needed/available: <b>{{ volunteerBaseline }}</b></p>
+  <div class="forecasts-section">
+    <h2>Forecasts</h2>
+    <div class="forecast-baselines">
+      <div class="baseline-card baseline-card--wide">
+        <div class="forecast-title-row">
+          <span class="forecast-title">Attendance Trend Line</span>
+        </div>
+        <div class="forecast-chart-large" style="margin-bottom:0;">
+          <canvas ref="attendanceCanvas"></canvas>
+        </div>
+        <div class="baseline-info-row" style="margin-top:0.3rem;">
+          <span class="baseline-label-small">Current Baseline:</span>
+          <span class="baseline-value-small">{{ attendanceBaseline }}</span>
+          <span class="baseline-label-tiny">(Avg. turnout in WKND Service)</span>
+        </div>
+      </div>
+      <div class="baseline-card-group">
+        <div class="baseline-card baseline-card--narrow">
+          <h4>Active D-Groups</h4>
+          <div class="baseline-value">{{ dgroupBaseline }}</div>
+          <div class="baseline-label">Current active D-Groups</div>
+        </div>
+        <div class="baseline-card baseline-card--narrow">
+          <h4>Volunteer Count</h4>
+          <div class="baseline-value">{{ volunteerBaseline }}</div>
+          <div class="baseline-label">Avg. volunteers needed/available per event</div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -20,10 +34,9 @@
 <script setup>
 import { ref, onMounted, watch, nextTick, onBeforeUnmount } from 'vue'
 import Chart from 'chart.js/auto'
-import { useEventsStore } from '@/stores/events'
-import { useAttendanceStore } from '@/stores/attendance'
-import { useMembersStore } from '@/stores/members'
-import { useLeadersStore } from '@/stores/leaders'
+import { useEventsStore } from '../stores/events.js'
+import { useAttendanceStore } from '../stores/attendance.js'
+import { useMembersStore } from '../stores/members.js'
 
 // Use environment variable (Vite) for ML API base URL
 const ML_API_BASE = import.meta.env.VITE_ML_API_URL || 'http://localhost:8000'
@@ -31,7 +44,6 @@ const ML_API_BASE = import.meta.env.VITE_ML_API_URL || 'http://localhost:8000'
 const eventsStore = useEventsStore()
 const attendanceStore = useAttendanceStore()
 const membersStore = useMembersStore()
-const leadersStore = useLeadersStore()
 
 const attendanceBaseline = ref(0)
 const dgroupBaseline = ref(0)
@@ -133,7 +145,7 @@ function computeBaselines() {
   } else {
     attendanceBaseline.value = 0
   }
-  dgroupBaseline.value = (leadersStore.leaders || []).length || 0
+  dgroupBaseline.value = 0 // No leaders store, set to 0 or adjust as needed
 
   if (events.length) {
     const totals = events.map(event => {
@@ -226,11 +238,11 @@ onMounted(async () => {
 
 // watch stores and recompute
 watch(
-  () => [eventsStore.events, attendanceStore.allAttendance, membersStore.members, leadersStore.leaders],
+  () => [eventsStore.events, attendanceStore.allAttendance, membersStore.members],
   async () => {
-    await fetchForecast()
-    computeBaselines()
-    renderChart()
+  await fetchForecast()
+  computeBaselines()
+  renderChart()
 },
 { deep: true }
 )
@@ -244,14 +256,120 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.forecast-section {
-  margin: 2rem 0;
-  padding: 1rem;
+/* Forecasts section: tighter and more responsive */
+.forecasts-section {
+  margin: 1.2rem 0 0.5rem 0;
+  padding: 0.5rem 0.5rem 0.5rem 0.5rem;
   background: #fafafa;
   border-radius: 10px;
   box-shadow: 0 2px 8px rgba(20,20,30,0.06);
+  width: 100%;
+  max-width: 100vw;
+  box-sizing: border-box;
 }
-.forecast-item {
-  margin-bottom: 2rem;
+/* Layout for forecast section */
+.forecast-baselines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 0.5rem;
+  align-items: stretch;
+  width: 100%;
+}
+.baseline-card {
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 1px 4px rgba(20,20,30,0.07);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-bottom: 0.5rem;
+}
+.baseline-card--wide {
+  flex: 2 1 420px;
+  min-width: 260px;
+  max-width: 100%;
+  padding: 1rem 1rem 1.2rem 1rem;
+  justify-content: flex-start;
+  box-sizing: border-box;
+}
+.forecast-title-row {
+  width: 100%;
+  margin-bottom: 0.7rem;
+}
+.forecast-title {
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: #1976D2;
+}
+.forecast-chart-large {
+  width: 100%;
+  min-height: 180px;
+  height: 28vw;
+  max-height: 340px;
+  margin-bottom: 0;
+  box-sizing: border-box;
+}
+.baseline-info-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-top: 0.2rem;
+}
+.baseline-label-small {
+  font-size: 0.98rem;
+  color: #888;
+}
+.baseline-value-small {
+  font-size: 1.5rem;
+  font-weight: 700;
+  color: #1976D2;
+}
+.baseline-label-tiny {
+  font-size: 0.92rem;
+  color: #aaa;
+  margin-left: 0.3rem;
+}
+.baseline-card-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  flex: 1 1 140px;
+  min-width: 120px;
+  max-width: 220px;
+  justify-content: flex-start;
+}
+.baseline-card--narrow {
+  padding: 0.7rem 0.7rem 1rem 0.7rem;
+  min-width: 120px;
+  max-width: 220px;
+}
+.baseline-value {
+  font-size: 2.2rem;
+  font-weight: 700;
+  color: #1976D2;
+  margin: 0.5rem 0 0.2rem 0;
+}
+.baseline-label {
+  font-size: 0.98rem;
+  color: #888;
+  margin-bottom: 0.5rem;
+}
+@media (max-width: 900px) {
+  .forecast-baselines {
+    flex-direction: column;
+    gap: 0.7rem;
+  }
+  .baseline-card--wide, .baseline-card-group, .baseline-card--narrow {
+    min-width: 0;
+    max-width: 100%;
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+  .forecast-chart-large {
+    min-height: 100px;
+    height: 32vw;
+    max-height: 180px;
+  }
 }
 </style>
