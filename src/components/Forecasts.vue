@@ -75,8 +75,10 @@ function buildHistory() {
         isoDate = d
       }
       const count = attendance.filter(a => a.eventId === ev.id).length
-      return { date: isoDate, attendance: count, eventId: ev.id, name: ev.name }
+      if (!isoDate) return null // skip if date is invalid
+      return { date: isoDate, attendance: count }
     })
+    .filter(r => r) // remove nulls
     .filter(r => r && r.attendance !== undefined)
     .filter(r => r.attendance > 0) // only use events with attendance > 0
     .slice(0, 30) // limit to last 30 points
