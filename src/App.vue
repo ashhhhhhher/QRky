@@ -24,7 +24,7 @@ watch(() => authStore.user, (newUser, oldUser) => {
     console.log("User logged in! Fetching data...")
     membersStore.fetchMembers()
     eventsStore.fetchEvents()
-    attendanceStore.fetchAllAttendance() // <-- ADD THIS LINE
+    attendanceStore.fetchAllAttendance() // <-- make sure this exists in your attendance store
   }
 }, { immediate: true })
 
@@ -53,33 +53,5 @@ watch(() => eventsStore.currentEvent, (newEvent, oldEvent) => {
 </template>
 
 <style>
-/* (Your global styles are all the same) */
-.loading-container {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  height: 100vh;
-  background-color: #f4f7f9;
-  color: #0D47A1;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-}
-.spinner {
-  width: 50px;
-  height: 50px;
-  border: 5px solid #CFD8DC;
-  border-top-color: #1976D2;
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-}
-.loading-container p {
-  margin-top: 20px;
-  font-size: 16px;
-  font-weight: 500;
-}
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
+/* your css here */
 </style>

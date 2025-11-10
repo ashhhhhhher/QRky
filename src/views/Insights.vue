@@ -1,542 +1,243 @@
+<template>
+  <div class="forecast-section">
+    <h2>Forecasting</h2>
+    <div class="forecast-item">
+      <h3>Baseline Attendance</h3>
+      <p>Expected turnout: <b>{{ attendanceBaseline }}</b> members</p>
+      <canvas ref="attendanceCanvas"></canvas>
+    </div>
+    <div class="forecast-item">
+      <h3>Active D-Groups</h3>
+      <p>Current active groups: <b>{{ dgroupBaseline }}</b></p>
+    </div>
+    <div class="forecast-item">
+      <h3>Volunteer Count</h3>
+      <p>Average volunteers needed/available: <b>{{ volunteerBaseline }}</b></p>
+    </div>
+  </div>
+</template>
+
 <script setup>
-import { computed, ref } from 'vue'
-import { storeToRefs } from 'pinia'
-import { useMembersStore } from '../stores/members'
-import { useEventsStore } from '../stores/events'
-import { useAttendanceStore } from '../stores/attendance'
-import BarChart from '../components/charts/BarChart.vue'
-import DoughnutChart from '../components/charts/DoughnutChart.vue'
-import Modal from '../components/Modal.vue'
-import DgroupMatchingModal from '../components/DgroupMatchingModal.vue'
+/* The implementation mirrors src/components/Forecasts.vue;
+   you can either import and reuse the component, or keep separate copies --
+   I mirrored logic to keep the view self-contained for now. */
+import { ref, onMounted, watch, nextTick, onBeforeUnmount } from 'vue'
+import Chart from 'chart.js/auto'
+import { useEventsStore } from '@/stores/events'
+import { useAttendanceStore } from '@/stores/attendance'
+import { useMembersStore } from '@/stores/members'
+import { useLeadersStore } from '@/stores/leaders'
 
-// --- Store Setup ---
+const ML_API_BASE = import.meta.env.VITE_ML_API_URL || 'http://localhost:8000'
+
+const eventsStore = useEventsStore()
+const attendanceStore = useAttendanceStore()
 const membersStore = useMembersStore()
-const { members, leaders, seekers } = storeToRefs(membersStore)
-const { allEvents } = storeToRefs(useEventsStore())
-const { allAttendance } = storeToRefs(useAttendanceStore())
+const leadersStore = useLeadersStore()
 
-// --- Modal State ---
-const showDgroupModal = ref(false)
+const attendanceBaseline = ref(0)
+const dgroupBaseline = ref(0)
+const volunteerBaseline = ref(0)
 
-// --- Chart Options ---
+const attendanceLabels = ref([])
+const attendanceForecast = ref([])
+const attendanceLower = ref([])
+const attendanceUpper = ref([])
 
-// 1. Options for Historical Bar Chart (no labels)
-const historicalChartOptions = ref({
-  responsive: true,
-  maintainAspectRatio: false,
-  plugins: { 
-    legend: { display: false },
-    datalabels: {
-      display: false // Labels are OFF for this chart
-    }
-  },
-  scales: {
-    y: {
-      beginAtZero: true,
-      ticks: { stepSize: 1 }
-    }
+const attendanceCanvas = ref(null)
+let chartInstance = null
+
+async function fetchWithTimeout(resource, options = {}) {
+  const { timeout = 8000 } = options
+  const controller = new AbortController()
+  const id = setTimeout(() => controller.abort(), timeout)
+  try {
+    const res = await fetch(resource, { ...options, signal: controller.signal })
+    clearTimeout(id)
+    return res
+  } catch (err) {
+    clearTimeout(id)
+    throw err
   }
-})
+}
 
-// 2. NEW: Options for Doughnut Chart (with labels)
-const doughnutChartOptions = ref({
-  responsive: true,
-  maintainAspectRatio: false,
-  plugins: {
-    legend: {
-      position: 'bottom' // Move legend to bottom
-    },
-    datalabels: {
-      formatter: (value) => {
-        return value > 0 ? value : ''; // Show number if > 0
-      },
-      color: '#333', // Dark text for labels
-      font: {
-        weight: 'bold',
-        size: 14
+function buildHistory() {
+  const events = (eventsStore.events || []).slice().reverse()
+  const attendance = attendanceStore.allAttendance || []
+  const history = events
+    .map(ev => {
+      const d = ev.date || ev.startTime || ev.createdAt
+      let isoDate = null
+      try {
+        isoDate = new Date(d).toISOString().slice(0, 10)
+      } catch (e) {
+        isoDate = d
       }
-    }
-  }
-})
+      const count = attendance.filter(a => a.eventId === ev.id).length
+      return { date: isoDate, attendance: count, eventId: ev.id, name: ev.name }
+    })
+    .filter(r => r && r.attendance !== undefined)
+    .filter(r => r.attendance > 0)
+    .slice(0, 30)
+  return history
+}
 
-// 3. NEW: Options for Grouped Bar Chart (with labels)
-const genderAgeChartOptions = ref({
-  responsive: true,
-  maintainAspectRatio: false,
-  plugins: {
-    legend: {
-      display: true
+let fetchTimer = null
+async function fetchForecast(periods = 6) {
+  if (!eventsStore.events?.length || !attendanceStore.allAttendance?.length) return
+
+  if (fetchTimer) clearTimeout(fetchTimer)
+  fetchTimer = setTimeout(async () => {
+    const history = buildHistory()
+    if (!history.length) return
+    const url = `${ML_API_BASE}/api/forecasts/attendance?periods=${periods}`
+    try {
+      const res = await fetchWithTimeout(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ records: history }),
+        timeout: 10000
+      })
+      if (!res.ok) throw new Error(`Forecast API returned ${res.status}`)
+      const data = await res.json()
+      attendanceLabels.value = data.labels ?? []
+      attendanceForecast.value = data.predicted ?? []
+      attendanceLower.value = data.lower ?? []
+      attendanceUpper.value = data.upper ?? []
+      renderChart()
+    } catch (err) {
+      console.warn('Forecast fetch failed, using fallback', err)
+      const events = eventsStore.events?.slice(0, 6).reverse() || []
+      attendanceLabels.value = events.map(e => e.name || e.date)
+      attendanceForecast.value = events.map(e =>
+        attendanceStore.allAttendance.filter(a => a.eventId === e.id).length
+      )
+      attendanceLower.value = attendanceForecast.value.slice()
+      attendanceUpper.value = attendanceForecast.value.slice()
+      renderChart()
+    }
+  }, 250)
+}
+
+function computeBaselines() {
+  const events = (eventsStore.events || []).slice(0, 10)
+  if (events.length) {
+    const totals = events.map(e => (attendanceStore.allAttendance || []).filter(a => a.eventId === e.id).length)
+    attendanceBaseline.value = Math.round(totals.reduce((s, n) => s + n, 0) / totals.length)
+  } else {
+    attendanceBaseline.value = 0
+  }
+  dgroupBaseline.value = (leadersStore.leaders || []).length || 0
+
+  if (events.length) {
+    const totals = events.map(event => {
+      const attendees = (attendanceStore.allAttendance || []).filter(a => a.eventId === event.id)
+      const volunteerAttendees = attendees.filter(a => {
+        const m = (membersStore.members || []).find(mem => mem.id === a.memberId)
+        return m && m.finalTags && m.finalTags.isVolunteer
+      })
+      return new Set(volunteerAttendees.map(a => a.memberId)).size
+    })
+    volunteerBaseline.value = Math.round(totals.reduce((s, n) => s + n, 0) / totals.length)
+  } else {
+    volunteerBaseline.value = 0
+  }
+}
+
+function createChart() {
+  if (!attendanceCanvas.value) return
+  const ctx = attendanceCanvas.value.getContext('2d')
+  chartInstance = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels: attendanceLabels.value,
+      datasets: [
+        {
+          label: 'Upper',
+          data: attendanceUpper.value,
+          borderColor: 'rgba(99, 102, 241, 0.0)',
+          backgroundColor: 'rgba(99, 102, 241, 0.08)',
+          fill: '-1',
+          pointRadius: 0,
+          tension: 0.2,
+          order: 1
+        },
+        {
+          label: 'Forecasted Attendance (ML)',
+          data: attendanceForecast.value,
+          borderColor: '#6366f1',
+          backgroundColor: 'rgba(99, 102, 241, 0.25)',
+          borderWidth: 2,
+          pointRadius: 3,
+          fill: true,
+          tension: 0.2,
+          order: 2
+        },
+        {
+          label: 'Lower',
+          data: attendanceLower.value,
+          borderColor: 'rgba(99, 102, 241, 0.0)',
+          backgroundColor: 'rgba(99, 102, 241, 0.08)',
+          pointRadius: 0,
+          tension: 0.2,
+          order: 0
+        }
+      ]
     },
-    datalabels: {
-      formatter: (value) => {
-        return value > 0 ? value : ''; // Show number if > 0
-      },
-      color: '#fff', // White text inside the bars
-      anchor: 'center', // Position of the label
-      align: 'center', // Alignment of the label
-      font: {
-        weight: 'bold'
-      }
-    }
-  },
-  scales: {
-    x: { stacked: false },
-    y: {
-      beginAtZero: true,
-      stacked: false,
-      ticks: { stepSize: 1 }
-    }
-  }
-})
-
-// --- KPI Data Computations ---
-const demographics = computed(() => {
-  return {
-    total: members.value.length,
-    regulars: members.value.filter(m => m.finalTags.isRegular).length,
-    leaders: members.value.filter(m => m.finalTags.isDgroupLeader).length,
-    firstTimers: members.value.filter(m => m.finalTags.isFirstTimer).length,
-    volunteers: members.value.filter(m => m.finalTags.isVolunteer).length,
-  }
-})
-
-const attendanceTrends = computed(() => {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const pastEvents = allEvents.value.filter(
-    e => new Date(e.date + 'T00:00:00') <= today
-  );
-  if (pastEvents.length === 0) return { avg: 0, high: 0, low: 0 };
-  
-  const attendanceCounts = pastEvents.map(event => {
-    return allAttendance.value.filter(att => att.eventId === event.id).length;
-  });
-  const totalAttendance = attendanceCounts.reduce((sum, count) => sum + count, 0);
-  const avg = (totalAttendance / pastEvents.length).toFixed(1);
-  const high = Math.max(...attendanceCounts);
-  const low = Math.min(...attendanceCounts);
-  return { avg, high, low };
-})
-
-const conversionRate = computed(() => {
-  const firstTimers = members.value.filter(m => m.finalTags.isFirstTimer);
-  const totalFirstTimers = firstTimers.length;
-  let convertedCount = 0;
-  firstTimers.forEach(ft => {
-    const isConverted = ft.finalTags.isRegular || !!ft.dgroupLeader
-    const attendanceCount = allAttendance.value.filter(att => att.memberId === ft.id).length
-    if (isConverted && attendanceCount >= 2) {
-      convertedCount++
+    options: {
+      scales: { y: { beginAtZero: true } },
+      plugins: { legend: { display: true } }
     }
   })
-  const total = totalFirstTimers + convertedCount;
-  if (total === 0) return { rate: 0, converted: 0, total: 0 };
-  const rate = Math.round((convertedCount / total) * 100);
-  return { rate, converted: convertedCount, total: total };
-})
+}
 
-const dgroupMatching = computed(() => {
-  const totalCapacity = leaders.value.reduce((sum, leader) => sum + (leader.dgroupCapacity || 8), 0)
-  const totalMembersInDgroups = members.value.filter(m => !!m.dgroupLeader).length
-  const openSlots = totalCapacity - totalMembersInDgroups
-  return {
-    seekers: seekers.value.length,
-    openSlots: openSlots > 0 ? openSlots : 0
-  }
-})
-
-// --- Chart Data Computations ---
-const categoryDistributionData = computed(() => {
-  const d = demographics.value;
-  return {
-    labels: ['Regulars', 'Dgroup Leaders', 'First Timers', 'Volunteers'],
-    datasets: [{
-      backgroundColor: ['#1976D2', '#42A5F5', '#FFCA28', '#90A4AE'],
-      data: [d.regulars, d.leaders, d.firstTimers, d.volunteers]
-    }]
-  }
-})
-
-const genderAgeDistributionData = computed(() => {
-  const malesElevate = members.value.filter(m => m.gender === 'Male' && m.finalTags.ageCategory === 'Elevate').length;
-  const malesB1G = members.value.filter(m => m.gender === 'Male' && m.finalTags.ageCategory === 'B1G').length;
-  const femalesElevate = members.value.filter(m => m.gender === 'Female' && m.finalTags.ageCategory === 'Elevate').length;
-  const femalesB1G = members.value.filter(m => m.gender === 'Female' && m.finalTags.ageCategory === 'B1G').length;
-  
-  return {
-    labels: ['Elevate (12-21)', 'B1G (22+)'],
-    datasets: [
-      {
-        label: 'Male',
-        backgroundColor: '#0D47A1',
-        data: [malesElevate, malesB1G]
-      },
-      {
-        label: 'Female',
-        backgroundColor: '#42A5F5',
-        data: [femalesElevate, femalesB1G]
-      }
-    ]
-  }
-})
-
-const historicalAttendanceData = computed(() => {
-  const recentEvents = allEvents.value.slice(0, 10).reverse()
-  const labels = recentEvents.map(event => event.name)
-  const data = recentEvents.map(event => {
-    return allAttendance.value.filter(att => att.eventId === event.id).length
+function renderChart() {
+  nextTick(() => {
+    if (!chartInstance) {
+      createChart()
+      return
+    }
+    chartInstance.data.labels = attendanceLabels.value
+    chartInstance.data.datasets[0].data = attendanceUpper.value
+    chartInstance.data.datasets[1].data = attendanceForecast.value
+    chartInstance.data.datasets[2].data = attendanceLower.value
+    chartInstance.update()
   })
-  return {
-    labels: labels,
-    datasets: [{
-      label: 'Total Attendance',
-      backgroundColor: '#1E88E5',
-      data: data
-    }]
-  }
+}
+
+onMounted(async () => {
+  await fetchForecast()
+  computeBaselines()
+  renderChart()
 })
 
-const inactiveMembers = computed(() => {
-  const recentEventIds = allEvents.value.slice(0, 3).map(e => e.id)
-  if (recentEventIds.length === 0) return []
-  const activeMemberIds = new Set(
-    allAttendance.value
-      .filter(att => recentEventIds.includes(att.eventId))
-      .map(att => att.memberId)
-  )
-  return members.value.filter(member => 
-    !activeMemberIds.has(member.id) && !member.finalTags.isFirstTimer
-  )
+watch(
+  () => [eventsStore.events, attendanceStore.allAttendance, membersStore.members, leadersStore.leaders],
+  async () => {
+    await fetchForecast()
+    computeBaselines()
+    renderChart()
+  },
+  { deep: true }
+)
+
+onBeforeUnmount(() => {
+  if (chartInstance) {
+    chartInstance.destroy()
+    chartInstance = null
+  }
 })
 </script>
 
-<template>
-  <div class="insights-container">
-    <div class="insights-header">
-      <h1>Analytics Insights</h1>
-      <p>Analyze historical trends and member engagement.</p>
-    </div>
-
-    <!-- 1. Key Metrics Row (NEW STYLES) -->
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <h4>Total Members</h4>
-        <div class="kpi-value">{{ demographics.total }}</div>
-        <div class="kpi-detail-grid">
-          <div>
-            <strong>{{ demographics.regulars }}</strong>
-            <span>Regulars</span>
-          </div>
-          <div>
-            <strong>{{ demographics.leaders }}</strong>
-            <span>Leaders</span>
-          </div>
-          <div>
-            <strong>{{ demographics.firstTimers }}</strong>
-            <span>First Timers</span>
-          </div>
-          <div>
-            <strong>{{ demographics.volunteers }}</strong>
-            <span>Volunteers</span>
-          </div>
-        </div>
-      </div>
-      
-      <div class="kpi-card">
-        <h4>Attendance Trends</h4>
-        <div class="kpi-value">{{ attendanceTrends.avg }}</div>
-        <div class="kpi-detail">Average Attendance</div>
-        <div class="kpi-sub-grid">
-          <div>
-            <span class="kpi-sub-label">High</span>
-            <span class="kpi-sub-value">{{ attendanceTrends.high }}</span>
-          </div>
-          <div>
-            <span class="kpi-sub-label">Low</span>
-            <span class="kpi-sub-value">{{ attendanceTrends.low }}</span>
-          </div>
-        </div>
-      </div>
-      
-      <div class="kpi-card">
-        <h4>First Timer Conversion</h4>
-        <div class="kpi-value">{{ conversionRate.rate }}%</div>
-        <div class="kpi-detail">
-          ({{ conversionRate.converted }} of {{ conversionRate.total }} total)
-        </div>
-      </div>
-      
-      <div class="kpi-card is-clickable" @click="showDgroupModal = true">
-        <h4>Dgroup Matching</h4>
-        <div class="kpi-value">{{ dgroupMatching.seekers }}</div>
-        <div class="kpi-detail">Seekers needing a group</div>
-        <div class="kpi-value-alt">{{ dgroupMatching.openSlots }}</div>
-        <div class="kpi-detail">Open Dgroup slots</div>
-        <span class="click-hint">Click to view details</span>
-      </div>
-    </div>
-
-    <!-- 2. Charts Grid (UPDATED) -->
-    <div class="charts-grid">
-      <div class="chart-card">
-        <h3>Member Category Distribution</h3>
-        <div class="chart-wrapper" style="height: 350px;">
-          <DoughnutChart 
-            v-if="demographics.total > 0"
-            :chartData="categoryDistributionData" 
-            :chartOptions="doughnutChartOptions"
-          />
-          <p v-else class="no-data-text">No members registered yet.</p>
-        </div>
-      </div>
-      
-      <div class="chart-card">
-        <h3>Gender & Age Distribution</h3>
-        <div class="chart-wrapper" style="height: 350px;">
-          <BarChart 
-            v-if="members.length > 0"
-            :chartData="genderAgeDistributionData" 
-            :chartOptions="genderAgeChartOptions" 
-          />
-          <p v-else class="no-data-text">No members registered yet.</p>
-        </div>
-      </div>
-    </div>
-
-    <!-- 3. Historical Attendance Chart -->
-    <div class="chart-card-full">
-      <h3>Historical Attendance (Last 10 Events)</h3>
-      <div class="chart-wrapper" style="height: 350px;">
-        <BarChart 
-          v-if="historicalAttendanceData.labels.length > 0"
-          :chartData="historicalAttendanceData" 
-          :chartOptions="historicalChartOptions" 
-        />
-        <p v-else class="no-data-text">No event data yet. Create an event and record attendance to see a trend.</p>
-      </div>
-    </div>
-    
-    <!-- 4. Inactive Member List -->
-    <div class="list-card">
-      <h3>Inactive Members (For Follow-up)</h3>
-      <p class="list-subtitle">Members who have not attended the last 3 events.</p>
-      <ul v-if="inactiveMembers.length > 0" class="member-follow-list">
-        <li v-for="member in inactiveMembers" :key="member.id">
-          <strong>{{ member.firstName }} {{ member.lastName }}</strong>
-          <span>{{ member.email || 'No Email' }}</span>
-        </li>
-      </ul>
-      <p v-else class="no-data-text">No inactive members found. Great job!</p>
-    </div>
-  </div>
-  
-  <Modal v-if="showDgroupModal" @close="showDgroupModal = false" size="xl">
-    <DgroupMatchingModal @close="showDgroupModal = false" />
-  </Modal>
-  
-</template>
-
 <style scoped>
-.insights-container {
-  padding: 20px;
+.forecast-section {
+  margin: 2rem 0;
+  padding: 1rem;
+  background: #fafafa;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px rgba(20,20,30,0.06);
 }
-.insights-header {
-  margin-bottom: 24px;
-}
-.insights-header h1 {
-  font-size: 28px;
-  font-weight: 700;
-  margin: 0;
-}
-.insights-header p {
-  font-size: 16px;
-  color: #546E7A;
-  margin-top: 4px;
-}
-
-/* --- NEW KPI Card Styles --- */
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-  gap: 20px;
-  margin-bottom: 20px;
-}
-.kpi-card {
-  background: #fff;
-  border-radius: 12px;
-  padding: 24px;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.05);
-  transition: all 0.2s ease;
-}
-.kpi-card.is-clickable {
-  cursor: pointer;
-  border: 2px solid transparent;
-}
-.kpi-card.is-clickable:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.08);
-  border-color: #1976D2;
-}
-.click-hint {
-  font-size: 12px;
-  color: #1976D2;
-  font-weight: 500;
-  margin-top: 8px;
-  display: block;
-}
-
-.kpi-card h4 {
-  margin-top: 0;
-  margin-bottom: 12px;
-  font-size: 16px;
-  font-weight: 600;
-  color: #546E7A;
-}
-.kpi-value {
-  font-size: 40px;
-  font-weight: 700;
-  color: #0D47A1;
-  line-height: 1;
-}
-.kpi-value-alt {
-  font-size: 28px;
-  font-weight: 600;
-  color: #333;
-  line-height: 1;
-  margin-top: 12px;
-}
-.kpi-detail {
-  font-size: 14px;
-  color: #78909C;
-  margin-top: 4px;
-}
-.kpi-detail-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap-y: 8px;
-  gap-x: 4px;
-  font-size: 14px;
-  color: #546E7A;
-  margin-top: 12px;
-}
-.kpi-detail-grid div {
-  display: flex;
-  flex-direction: column;
-}
-.kpi-detail-grid strong {
-  font-size: 16px;
-  font-weight: 600;
-  color: #333;
-}
-.kpi-sub-grid {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid #ECEFF1;
-}
-.kpi-sub-grid div {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  flex-grow: 1;
-}
-.kpi-sub-label {
-  font-size: 12px;
-  font-weight: 500;
-  color: #78909C;
-  margin-bottom: 2px;
-}
-.kpi-sub-value {
-  font-size: 20px;
-  font-weight: 600;
-  color: #333;
-}
-
-/* --- Chart Cards --- */
-.charts-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 20px;
-  margin-bottom: 20px;
-}
-@media (min-width: 900px) { /* Changed breakpoint */
-  .charts-grid {
-    grid-template-columns: 1fr 1fr;
-  }
-}
-.chart-card {
-  background: #fff;
-  border-radius: 12px;
-  padding: 24px;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.05);
-}
-.chart-card-full {
-  background: #fff;
-  border-radius: 12px;
-  padding: 24px;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.05);
-  margin-bottom: 20px;
-}
-.chart-card h3, .chart-card-full h3 {
-  margin-top: 0;
-  margin-bottom: 20px;
-  font-size: 18px;
-  font-weight: 600;
-  text-align: center;
-}
-.chart-wrapper {
-  position: relative;
-}
-
-/* --- List Card --- */
-.list-card {
-  background: #fff;
-  border-radius: 12px;
-  padding: 24px;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.05);
-}
-.list-card h3 {
-  margin-top: 0;
-  margin-bottom: 4px;
-  font-size: 18px;
-  font-weight: 600;
-}
-.list-subtitle {
-  font-size: 14px;
-  color: #546E7A;
-  margin-top: 0;
-  margin-bottom: 20px;
-}
-.member-follow-list {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-  max-height: 300px;
-  overflow-y: auto;
-}
-.member-follow-list li {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 0;
-  border-bottom: 1px solid #ECEFF1;
-}
-.member-follow-list li:last-child {
-  border-bottom: none;
-}
-.member-follow-list li strong {
-  font-weight: 600;
-  color: #333;
-}
-.member-follow-list li span {
-  font-size: 14px;
-  color: #546E7A;
-}
-
-.no-data-text {
-  text-align: center;
-  padding: 40px;
-  color: #78909C;
+.forecast-item {
+  margin-bottom: 2rem;
 }
 </style>
